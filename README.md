@@ -1,87 +1,47 @@
-# DevOps Taskboard — Backend 🛠️
+# DevOps Taskboard: Backend 🛠️
 
-A REST API built with **Node.js + Express** that powers the DevOps Taskboard app.
-This is the backend service only. The frontend lives in a separate repository.
+A REST API built with **Node.js + Express** that powers the DevOps Taskboard.
+It's deployed to AWS EC2 by GitHub Actions. The server itself is built by Terraform in the **taskboard-infra** repo.
 
----
-
-## Project Structure
+## Project structure
 
 ```
-backend/
-├── package.json
-├── .env.example
-└── server.js
+taskboard-backend/
+├── server.js               # starts the HTTP server
+├── src/
+│   ├── app.js              # routes + validation (createApp)
+│   └── store.js            # in-memory data store + seed tasks
+├── tests/api.test.js       # Jest + Supertest
+├── Dockerfile              # production image (node:24-alpine, non-root)
+└── .github/workflows/deploy.yml
 ```
 
----
+> Data is stored **in memory**. Every restart, including every deploy, resets it to the seed tasks.
 
-## Prerequisites
-
-- [Node.js](https://nodejs.org/) v18 or higher → check with `node -v`
-- [npm](https://npmjs.com/) v9 or higher → check with `npm -v`
-
----
-
-## Setup & Running
-
-### Step 1 — Clone the repository
-
-```bash
-git clone https://github.com/<your-username>/taskboard-backend.git
-cd taskboard-backend
-```
-
-### Step 2 — Install dependencies
+## Run locally
 
 ```bash
 npm install
-```
-
-### Step 3 — Set up environment variables
-
-```bash
 cp .env.example .env
+npm run dev        # http://localhost:5000/api/health
+npm test           # Jest
 ```
 
-Open `.env` and confirm the values:
+## API
 
-```env
-PORT=5000
-FRONTEND_URL=http://localhost:5173
-```
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/health` | Health check (used by the deploy smoke test) |
+| GET | `/api/version` | Container ID, start time and Node.js version of the running container |
+| GET | `/api/tasks` | List tasks. Filters: `?status=` `?priority=` `?category=` `?done=` `?q=` |
+| GET | `/api/tasks/:id` | One task |
+| POST | `/api/tasks` | Create `{ title, description?, priority?, category?, status? }` |
+| PATCH | `/api/tasks/:id` | Update any of those fields (`status` and `done` stay in sync) |
+| DELETE | `/api/tasks/:id` | Delete |
+| GET | `/api/stats` | Counts by status / priority / category |
+| GET | `/api/activity` | Last 50 create/update/delete events |
 
-> ⚠️ `FRONTEND_URL` must match exactly where your frontend is running, otherwise you will get CORS errors.
-
-### Step 4 — Start the server
-
-```bash
-npm run dev
-```
-
-You should see:
-
-```
-🚀 Backend running on http://localhost:5000
-   Accepting requests from: http://localhost:5173
-   Health check: http://localhost:5000/api/health
-```
-
----
-
-## Available API Endpoints
-
-| Method | Endpoint       | Description          |
-|--------|----------------|----------------------|
-| GET    | /api/health    | Health check         |
-| GET    | /api/tasks     | Get all tasks        |
-| GET    | /api/tasks/:id | Get a single task    |
-| POST   | /api/tasks     | Create a new task    |
-| PATCH  | /api/tasks/:id | Update a task        |
-| DELETE | /api/tasks/:id | Delete a task        |
-| GET    | /api/stats     | Get task statistics  |
-
-### Example — Create a task
+Allowed values: priority `high|medium|low`, category `setup|config|devops|general`, status `todo|in_progress|done`.
 
 ```bash
 curl -X POST http://localhost:5000/api/tasks \
@@ -89,40 +49,21 @@ curl -X POST http://localhost:5000/api/tasks \
   -d '{"title": "My new task", "priority": "high", "category": "devops"}'
 ```
 
-### Example — Get all tasks
+## CI/CD (`.github/workflows/deploy.yml`)
 
-```bash
-curl http://localhost:5000/api/tasks
-```
-
----
-
-## Scripts
-
-| Command | Description |
+| Trigger | What runs |
 |---|---|
-| `npm run dev` | Start server with hot reload (nodemon) |
-| `npm start` | Start server without hot reload |
+| Pull request | `npm ci` + `npm test` only |
+| Push to `main` | test → build image tagged with the commit SHA → push to **ECR** → SSH deploy → smoke test |
+| Run workflow + `image_tag` | **Rollback**: skip the build, redeploy an existing image |
 
----
+Deploy details:
+- The pipeline reads the server IP and registry from SSM (`/taskboard/ec2_host`, `/taskboard/ecr_registry`), which Terraform writes.
+- The container joins the `taskboard` docker network with **no published port**. Only the frontend's nginx can reach it.
+- Smoke test: `/api/health` must answer `ok`. If it doesn't, the previous container is restored and the job fails.
 
-## Common Errors & Fixes
+Required GitHub settings are listed in the taskboard-infra README (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `EC2_SSH_KEY`).
 
-| Error | Cause | Fix |
-|---|---|---|
-| `CORS error` in frontend console | Wrong `FRONTEND_URL` in `.env` | Set it to `http://localhost:5173` |
-| `Port already in use` | Another process using port 5000 | Change `PORT` in `.env` |
-| `Cannot find module` | Dependencies not installed | Run `npm install` |
-| `.env` values undefined | Missing `.env` file | Run `cp .env.example .env` |
-
----
-
-## Related Repository
-
-- 🖥️ Frontend → [taskboard-frontend](https://github.com/<your-username>/taskboard-frontend)
-
----
-
-## Next Step — Dockerize It
-
-Once the app is running, the next challenge is to write a `Dockerfile` for this service and connect it with the frontend using `docker-compose.yml`.
+## Related repositories
+- 🖥️ Frontend: taskboard-frontend
+- 🌍 Infrastructure: taskboard-infra (Terraform)
