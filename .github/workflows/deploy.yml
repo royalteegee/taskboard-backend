@@ -1,159 +1,75 @@
-# name: backend CI/CD
+name: Build, Push and Deploy Backend
 
-# # test -> build & push to ECR -> deploy to the Terraform-managed EC2 over SSH
-# on:
-#   push:
-#     branches: [main]
-#     paths-ignore: ["**.md"]
-#   pull_request:
-#     branches: [main]
-#   workflow_dispatch:
-#     inputs:
-#       image_tag:
-#         description: "Rollback: redeploy an existing image tag (a commit SHA). Leave empty to build and deploy the current commit."
-#         required: false
-#         default: ""
+on:
+  push:
+    branches: [ main ]
 
-# # Never run two deploys of this service at the same time
-# concurrency:
-#   group: backend-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
-#   cancel-in-progress: false
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
 
-# env:
-#   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
-#   ECR_REPOSITORY: taskboard-backend
-#   CONTAINER_NAME: backend
-#   # Every image is tagged with the commit SHA, so any deploy can be traced back to (and rolled back to) a commit
-#   IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
 
-# jobs:
-#   # ---------------------------------------------------------------- CI
-#   test:
-#     runs-on: ubuntu-latest
-#     steps:
-#       - uses: actions/checkout@v4
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
 
-#       - uses: actions/setup-node@v4
-#         with:
-#           node-version: 24
-#           cache: npm
+      - name: Build the image
+        run: docker build -t "${{ steps.ecr.outputs.registry }}/taskboard-backend:latest" .
 
-#       - name: Install dependencies
-#         run: npm ci
+      - name: Push the image
+        run: docker push "${{ steps.ecr.outputs.registry }}/taskboard-backend:latest"
 
-#       - name: Run tests
-#         run: npm test
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
 
-#   # ---------------------------------------------------------------- build
-#   build-and-push:
-#     needs: test
-#     # PRs only test. A rollback (image_tag given) reuses an image that already exists.
-#     if: github.event_name != 'pull_request' && !inputs.image_tag
-#     runs-on: ubuntu-latest
-#     steps:
-#       - uses: actions/checkout@v4
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
 
-#       - name: Configure AWS credentials
-#         uses: aws-actions/configure-aws-credentials@v4
-#         with:
-#           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-#           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-#           aws-region: ${{ env.AWS_REGION }}
+      - name: Set up SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
-#       - name: Log in to Amazon ECR
-#         id: ecr
-#         uses: aws-actions/amazon-ecr-login@v2
+      # The EC2 instance has no AWS credentials, so the runner gets a temporary
+      # ECR password (valid 12 hours) and sends it to the server over SSH.
+      - name: Log the EC2 instance in to ECR
+        run: |
+          aws ecr get-login-password --region us-east-2 | \
+            ssh -i ~/.ssh/ec2.pem "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
+            "docker login --username AWS --password-stdin ${{ steps.ecr.outputs.registry }}"
 
-#       - name: Build the image
-#         env:
-#           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
-#         run: |
-#           docker build \
-#             -t "$IMAGE:$IMAGE_TAG" \
-#             -t "$IMAGE:latest" \
-#             .
-
-#       - name: Push the image to ECR
-#         run: docker push --all-tags "${{ steps.ecr.outputs.registry }}/$ECR_REPOSITORY"
-
-#   # ---------------------------------------------------------------- deploy
-#   deploy:
-#     needs: [test, build-and-push]
-#     # run when build succeeded OR was skipped on purpose (rollback); never on PRs
-#     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
-#     runs-on: ubuntu-latest
-#     steps:
-#       - name: Configure AWS credentials
-#         uses: aws-actions/configure-aws-credentials@v4
-#         with:
-#           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-#           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-#           aws-region: ${{ env.AWS_REGION }}
-
-#       # Terraform wrote these values to SSM Parameter Store, so the pipeline
-#       # always finds the current server even after Terraform replaces it.
-#       - name: Look up the server and registry (written by Terraform)
-#         run: |
-#           get() { aws ssm get-parameter --name "$1" --query Parameter.Value --output text; }
-#           echo "EC2_HOST=$(get /taskboard/ec2_host)" >> "$GITHUB_ENV"
-#           echo "REGISTRY=$(get /taskboard/ecr_registry)" >> "$GITHUB_ENV"
-
-#       - name: Check the image exists in ECR
-#         run: |
-#           aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$IMAGE_TAG" > /dev/null \
-#             || { echo "::error::Image $ECR_REPOSITORY:$IMAGE_TAG not found in ECR"; exit 1; }
-
-#       - name: Set up SSH key
-#         run: |
-#           mkdir -p ~/.ssh
-#           echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2.pem
-#           chmod 600 ~/.ssh/ec2.pem
-
-#       - name: Deploy the container on EC2
-#         env:
-#           EC2_USER: ${{ vars.EC2_USER || 'ubuntu' }}
-#         run: |
-#           ssh -i ~/.ssh/ec2.pem -o StrictHostKeyChecking=accept-new "$EC2_USER@$EC2_HOST" \
-#             "AWS_REGION=$AWS_REGION REGISTRY=$REGISTRY IMAGE=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG NAME=$CONTAINER_NAME TAG=$IMAGE_TAG bash -s" <<'EOF'
-#           set -euo pipefail
-
-#           # A brand-new server may still be installing Docker (Terraform user_data). Wait for it.
-#           cloud-init status --wait >/dev/null || true
-
-#           # The EC2 instance profile (from Terraform) lets the server pull from ECR — no keys on the box
-#           aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
-#           docker pull "$IMAGE"
-
-#           PREVIOUS=$(docker inspect -f '{{.Config.Image}}' "$NAME" 2>/dev/null || true)
-
-#           run() {
-#             docker rm -f "$NAME" >/dev/null 2>&1 || true
-#             # No -p: the backend is only reachable from the frontend's nginx over the "taskboard" network
-#             docker run -d --name "$NAME" --network taskboard --restart unless-stopped "$1" >/dev/null
-#           }
-#           run "$IMAGE"
-
-#           # Smoke test: does the new container answer its health check?
-#           for i in $(seq 1 20); do
-#             if docker exec "$NAME" wget -qO- http://127.0.0.1:5000/api/health 2>/dev/null | grep -q '"status":"ok"'; then
-#               echo "✅ $NAME is healthy"
-#               docker image prune -af >/dev/null
-#               exit 0
-#             fi
-#             sleep 2
-#           done
-
-#           echo "❌ $NAME failed its smoke test. Logs:"
-#           docker logs --tail 50 "$NAME" || true
-#           if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$IMAGE" ]; then
-#             echo "↩️  Rolling back to $PREVIOUS"
-#             run "$PREVIOUS"
-#           fi
-#           exit 1
-#           EOF
-
-#       - name: Summary
-#         run: |
-#           echo "### 🚀 Backend deployed" >> "$GITHUB_STEP_SUMMARY"
-#           echo "- Image: \`$ECR_REPOSITORY:$IMAGE_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-#           echo "- Check it: http://$EC2_HOST/api/version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Pull and restart on EC2
+        run: |
+          ssh -i ~/.ssh/ec2.pem "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" << 'EOF'
+            docker pull ${{ steps.ecr.outputs.registry }}/taskboard-backend:latest
+            docker network create taskboard || true
+            docker stop taskboard-backend || true
+            docker rm taskboard-backend || true
+            docker run -d \
+              --name taskboard-backend \
+              --network taskboard \
+              --restart unless-stopped \
+              --env-file /home/ubuntu/taskboard-backend/.env \
+              ${{ steps.ecr.outputs.registry }}/taskboard-backend:latest
+            docker image prune -f
+          EOF
