@@ -50,8 +50,6 @@ jobs:
           chmod 600 ~/.ssh/ec2.pem
           ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
-      # The EC2 instance has no AWS credentials, so the runner gets a temporary
-      # ECR password (valid 12 hours) and sends it to the server over SSH.
       - name: Log the EC2 instance in to ECR
         run: |
           aws ecr get-login-password --region us-east-2 | \
